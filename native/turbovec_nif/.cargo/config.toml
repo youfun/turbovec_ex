@@ -1,0 +1,5 @@
+# Keep the published NIF portable. Upstream turbovec already gates AVX-512 /
+# AVX2 behind runtime feature detection; do not add target-cpu=native here.
+
+[target.x86_64-unknown-linux-musl]
+rustflags = ["-C", "target-feature=-crt-static"]

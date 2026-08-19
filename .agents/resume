@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Fast reconnect for an existing turbovec_ex orb. Do not install anything here.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+export PATH="${HOME}/.cargo/bin:${HOME}/.local/share/elixir/v1.20.3-otp-28/bin:${HOME}/.local/bin:${PATH}"
+export TURBOVEC_BUILD="${TURBOVEC_BUILD:-1}"
+
+missing=0
+for cmd in erl elixir mix rustc cargo; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "resume: missing ${cmd} on PATH" >&2
+    missing=1
+  fi
+done
+
+if [ "$missing" -ne 0 ]; then
+  echo "resume: toolchain incomplete; run .agents/setup" >&2
+  exit 1
+fi
+
+mkdir -p .amp
+date -u +"%Y-%m-%dT%H:%M:%SZ" > .amp/resume-last-ran.txt
+
+echo "resume: erl=$(command -v erl) elixir=$(command -v elixir) rustc=$(command -v rustc)"

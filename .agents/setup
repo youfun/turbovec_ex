@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# Prepare a fresh Amp orb for turbovec_ex (Elixir + Rustler NIF).
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+otp_version="28.5.0.5"
+elixir_version="1.20.3"
+elixir_otp_major="28"
+elixir_home="${HOME}/.local/share/elixir/v${elixir_version}-otp-${elixir_otp_major}"
+profile_marker="# turbovec_ex orb toolchain"
+
+step() {
+  local name="$1"
+  shift
+  local start
+  start="$(date +%s)"
+  echo "==> ${name}"
+  "$@"
+  echo "    ${name} finished in $(( $(date +%s) - start ))s"
+}
+
+need_pkg() {
+  ! dpkg -s "$1" >/dev/null 2>&1
+}
+
+otp_release() {
+  command -v erl >/dev/null 2>&1 || return 1
+  erl -eval 'io:format("~s",[erlang:system_info(otp_release)]), halt().' -noshell 2>/dev/null
+}
+
+otp_usable() {
+  command -v erl >/dev/null 2>&1 || return 1
+  [ "$(otp_release)" = "28" ] || return 1
+  # Generic linux tarballs from erlang-dist may require a newer OpenSSL
+  # than Debian 12 ships. Refuse those and reinstall the debian12 package.
+  erl -noshell -eval 'try crypto:info_lib() of _ -> halt(0) catch _:_ -> halt(1) end.' \
+    >/dev/null 2>&1
+}
+
+remove_generic_otp_tarball() {
+  sudo rm -rf /usr/local/lib/erlang /usr/local/local
+  sudo rm -f /usr/local/bin/erl /usr/local/bin/erlc /usr/local/bin/escript \
+    /usr/local/bin/epmd /usr/local/bin/dialyzer /usr/local/bin/ct_run \
+    /usr/local/bin/typer /usr/local/bin/to_erl /usr/local/bin/run_erl
+}
+
+elixir_ok() {
+  command -v elixir >/dev/null 2>&1 || return 1
+  elixir --version 2>/dev/null | grep -Fq "Elixir ${elixir_version}"
+}
+
+rustc_ok() {
+  command -v rustc >/dev/null 2>&1 || return 1
+  local ver major minor
+  ver="$(rustc --version | awk '{print $2}')"
+  major="${ver%%.*}"
+  minor="${ver#*.}"
+  minor="${minor%%.*}"
+  [ "${major}" -gt 1 ] || { [ "${major}" -eq 1 ] && [ "${minor}" -ge 89 ]; }
+}
+
+ensure_profile() {
+  local profile="${HOME}/.bash_profile"
+  touch "$profile"
+  if ! grep -Fqx "$profile_marker" "$profile" 2>/dev/null; then
+    cat >> "$profile" <<EOF
+
+$profile_marker
+export PATH="\$HOME/.cargo/bin:${elixir_home}/bin:\$HOME/.local/bin:\$PATH"
+export LANG="\${LANG:-C.UTF-8}"
+export LC_ALL="\${LC_ALL:-C.UTF-8}"
+EOF
+  elif ! grep -Fq 'export LC_ALL="${LC_ALL:-C.UTF-8}"' "$profile" 2>/dev/null; then
+    cat >> "$profile" <<'EOF'
+export LANG="${LANG:-C.UTF-8}"
+export LC_ALL="${LC_ALL:-C.UTF-8}"
+EOF
+  fi
+}
+
+install_system_packages() {
+  local -a missing=()
+  local pkg
+  for pkg in build-essential ca-certificates curl unzip pkg-config libssl-dev; do
+    if need_pkg "$pkg"; then
+      missing+=("$pkg")
+    fi
+  done
+  if [ "${#missing[@]}" -eq 0 ]; then
+    echo "    system packages already present"
+    return 0
+  fi
+  sudo apt-get update
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
+}
+
+install_otp() {
+  local tmpdir deb expected
+  if otp_usable; then
+    echo "    Erlang/OTP $(otp_release) already usable ($(command -v erl))"
+    return 0
+  fi
+
+  # A previous generic linux tarball may have left an unusable OTP on PATH.
+  remove_generic_otp_tarball
+
+  tmpdir="$(mktemp -d)"
+  # Debian 12 package, not the generic linux tarball: the latter links
+  # crypto against OpenSSL 3.4, which bookworm does not provide.
+  deb="erlang-${otp_version}-debian12-amd64.deb"
+
+  curl -fsSL "https://github.com/benoitc/erlang-dist/releases/download/OTP-${otp_version}/SHA256SUMS" \
+    -o "${tmpdir}/SHA256SUMS"
+  expected="$(awk -v name="$deb" '$2 == name { print $1; exit }' "${tmpdir}/SHA256SUMS")"
+  if [ -z "$expected" ]; then
+    rm -rf "$tmpdir"
+    echo "no checksum for ${deb}" >&2
+    return 1
+  fi
+
+  curl -fL "https://github.com/benoitc/erlang-dist/releases/download/OTP-${otp_version}/${deb}" \
+    -o "${tmpdir}/${deb}"
+  echo "${expected}  ${tmpdir}/${deb}" | sha256sum -c -
+
+  sudo dpkg -i "${tmpdir}/${deb}" || sudo apt-get install -y -f
+  rm -rf "$tmpdir"
+  hash -r || true
+
+  if ! otp_usable; then
+    echo "Erlang/OTP ${otp_version} installed but crypto NIF is unusable" >&2
+    return 1
+  fi
+}
+
+install_elixir() {
+  local tmpdir zip
+  export PATH="${elixir_home}/bin:${PATH}"
+  if elixir_ok; then
+    echo "    Elixir ${elixir_version} already installed at ${elixir_home}"
+    return 0
+  fi
+
+  tmpdir="$(mktemp -d)"
+  zip="${tmpdir}/elixir.zip"
+
+  curl -fL "https://builds.hex.pm/builds/elixir/v${elixir_version}-otp-${elixir_otp_major}.zip" -o "$zip"
+  rm -rf "$elixir_home"
+  mkdir -p "$elixir_home"
+  unzip -q "$zip" -d "$elixir_home"
+  rm -rf "$tmpdir"
+  hash -r || true
+}
+
+install_rust() {
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+  if rustc_ok; then
+    echo "    rustc $(rustc --version) already on PATH"
+    return 0
+  fi
+
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain stable --profile minimal --no-modify-path
+  # rustup cannot update this running script's environment.
+  # shellcheck disable=SC1091
+  source "${HOME}/.cargo/env"
+}
+
+install_mix_deps() {
+  export PATH="${HOME}/.cargo/bin:${elixir_home}/bin:${PATH}"
+  mix local.hex --force --if-missing
+  mix local.rebar --force --if-missing
+  TURBOVEC_BUILD=1 mix deps.get
+  TURBOVEC_BUILD=1 mix compile
+}
+
+write_agent_notes() {
+  local amp_config_dir="${HOME}/.config/amp"
+  local notes="${amp_config_dir}/AGENTS.md"
+  local marker="## turbovec_ex orb"
+  mkdir -p "$amp_config_dir"
+  if [ -f "$notes" ] && grep -Fq "$marker" "$notes"; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$notes")"
+  cat >> "$notes" <<'EOF'
+
+## turbovec_ex orb
+
+- Toolchain: Erlang/OTP 28.5.0.5 from benoitc/erlang-dist, Elixir 1.20.3 (otp-28), rustup stable (MSRV 1.89).
+- `erl`, `elixir`, `mix`, `rustc`, and `cargo` are on PATH in login shells via `~/.bash_profile`.
+- After `mix deps.get`, run `mix test`. `Turbovec.nif_loaded?/0` should be true.
+- This repo has no long-lived app server; do not invent a portal unless asked.
+EOF
+}
+
+start="$(date +%s)"
+echo "turbovec_ex orb setup starting in ${repo_root}"
+
+step "install system packages" install_system_packages
+step "install Erlang/OTP ${otp_version}" install_otp
+step "install Elixir ${elixir_version}" install_elixir
+step "install Rust toolchain" install_rust
+step "persist login-shell PATH" ensure_profile
+step "fetch and compile Mix project" install_mix_deps
+step "write orb agent notes" write_agent_notes
+
+export PATH="${HOME}/.cargo/bin:${elixir_home}/bin:${PATH}"
+echo "erl:    $(command -v erl) (OTP $(otp_release))"
+echo "elixir: $(command -v elixir) ($(elixir --version | tr '\n' ' '))"
+echo "rustc:  $(command -v rustc) ($(rustc --version))"
+echo "mix:    $(command -v mix)"
+echo "turbovec_ex orb setup finished in $(( $(date +%s) - start ))s"

@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+*.ex linguist-language=Elixir
+*.exs linguist-language=Elixir
+native/** linguist-language=Rust
